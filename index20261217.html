@@ -1,0 +1,489 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Clock For Kindle</title>
+<style>
+  @font-face {
+    font-family: TIME;
+    src: url("fix7.ttf") format("truetype");
+  }
+
+  @font-face {
+    font-family: DATE;
+    src: url("date.ttf") format("truetype");
+  }
+
+  body {
+    margin: 0;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    height: 100vh;
+    background: white;
+  }
+
+  .app {
+    display: flex;
+    flex-direction: column;  /* 垂直排列 */
+    justify-content: flex-start;
+    align-items: flex-start;
+  }
+
+  .date-all {
+    display: -webkit-box;      /* 老旧 Safari/Kindle 支持 */
+    display: -webkit-flex;     /* 新 Safari 支持 */
+    display: flex;             /* 标准写法 */
+
+    -webkit-box-orient: horizontal;  /* 水平排列 */
+    -webkit-flex-direction: row;     /* 水平排列 */
+    flex-direction: row;             /* 标准水平排列 */
+
+    -webkit-box-pack: start;   /* 左对齐 */
+    -webkit-justify-content: flex-start;
+    justify-content: flex-start;
+
+    -webkit-box-align: start;  /* 上对齐 */
+    -webkit-align-items: flex-start;
+    align-items: flex-start;
+
+    flex-wrap: nowrap;          /* 防止换行 */
+  }
+
+  .time {
+    width: 757px;   /* div固定宽度 */
+    height: 100px;  /* div固定高度 */
+    border: 0px solid black;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-start; /* 垂直居上 */
+    align-items: flex-start;     /* 水平居左 */
+    font-family: TIME, sans-serif;
+    font-size: 307px;
+    text-align: center;
+    line-height: 1.38;
+    box-sizing: border-box;
+    padding-left: 15px; /* 内容整体右移 */
+  }
+
+  .date-left {
+    width: 100px;   /* div固定宽度 */
+    height: 100px;  /* div固定高度 */
+    border: 0px solid red;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-start; /* 垂直居左 */
+    align-items: flex-start;     /* 水平居上 */
+  }
+
+  .date {
+    border-collapse: collapse;
+  }
+
+  .date-inner {
+    line-height: 1;
+    text-align: center;
+  }
+
+  .date-d,
+  .date-w {
+    font-family: DATE, sans-serif;
+    color: black;
+    text-shadow: 1px 1px 0 #000, -1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000;
+  }
+
+  .date-d {
+    font-size: 60px;
+  }
+
+  .date-w {
+    font-size: 30px;
+  }
+</style>
+</head>
+<body>
+
+<div class="app">
+  <div class="time"></div>
+  <div class="date-all">
+    <div class="date-left"></div>
+    <table class="date" border="3" width="100" height="100">
+      <tr>
+        <td align="center" valign="middle">
+          <div class="date-inner">
+            <div class="date-d"></div>
+            <div class="date-w"></div>
+          </div>
+        </td>
+      </tr>
+    </table>
+  </div>
+</div>
+
+<script>
+(function () {
+  // ================= 可调配置常量 =================
+  var TIMEZONE_OFFSET_HOURS = 9;              // 显示时区（UTC+9）
+  var SYNC_INTERVAL_HOURS = 6;                // 常规校时间隔（小时），可改为 12 或 24
+  var REQUEST_TIMEOUT_MS = 8000;              // 单次校时超时（毫秒）
+  var MAX_VALID_RTT_MS = 5000;                // 单次校时最大可接受往返延迟（毫秒）
+  var CLOCK_JUMP_THRESHOLD_MS = 10000;        // 本地时钟突变检测阈值（毫秒）
+  var RETRY_DELAYS_MS = [                     // 校时失败退避重试间隔（毫秒）
+    60 * 1000,                                // 第 1 次失败：1 分钟后重试
+    5 * 60 * 1000,                            // 第 2 次失败：5 分钟后重试
+    15 * 60 * 1000                            // 第 3 次及以后：15 分钟后重试
+  ];
+  // ================================================
+
+  var TIMEZONE_OFFSET_MS = TIMEZONE_OFFSET_HOURS * 3600000;
+  var SYNC_INTERVAL_MS = SYNC_INTERVAL_HOURS * 3600000;
+  var WEEKDAYS = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
+
+  var domTime = document.querySelector('.time');
+  var domDate = document.querySelector('.date');
+  var domDateLeft = document.querySelector('.date-left');
+  var domDateD = document.querySelector('.date-d');
+  var domDateW = document.querySelector('.date-w');
+
+  // 状态变量（仅保存在当前会话内存中）
+  var offsetMs = 0;
+  var isSyncing = false;
+  var retryCount = 0;
+  var lastSyncAttemptMs = 0;
+  var minuteTimerId = null;
+  var syncTimerId = null;
+  var expectedWakeLocalMs = null;
+
+  var lastTimeText = '';
+  var lastDateKey = '';
+  var lastLocId = '';
+  var lastShape = '';
+
+  // 按原判断优先级与像素坐标严格保留，仅修正重复 ID
+  var LAYOUT_RULES = [
+    {
+      id: 'Hx1',
+      match: function (hh) { return hh === '01' || hh === '11' || hh === '21'; },
+      timeHeight: '30px',
+      leftWidth: '600px',
+      shape: 'square'
+    },
+    {
+      id: 'H1x',
+      match: function (hh) { return hh.charAt(0) === '1'; },
+      timeHeight: '160px',
+      leftWidth: '30px',
+      shape: 'square'
+    },
+    {
+      id: 'Hx4',
+      match: function (hh) { return hh === '04' || hh === '14'; },
+      timeHeight: '305px',
+      leftWidth: '450px',
+      shape: 'square'
+    },
+    {
+      id: 'H07H17',
+      match: function (hh) { return hh === '07' || hh === '17'; },
+      timeHeight: '305px',
+      leftWidth: '600px',
+      shape: 'square'
+    },
+    {
+      id: 'H0x',
+      match: function (hh) { return hh.charAt(0) === '0'; },
+      timeHeight: '160px',
+      leftWidth: '165px',
+      shape: 'square'
+    },
+    {
+      id: 'H20',
+      match: function (hh) { return hh === '20'; },
+      timeHeight: '160px',
+      leftWidth: '490px',
+      shape: 'square'
+    },
+    {
+      id: 'M1x',
+      match: function (hh, mm) { return mm.charAt(0) === '1'; },
+      timeHeight: '580px',
+      leftWidth: '30px',
+      shape: 'square'
+    },
+    {
+      id: 'M3x',
+      match: function (hh, mm) { return mm.charAt(0) === '3'; },
+      timeHeight: '580px',
+      leftWidth: '20px',
+      shape: 'square'
+    },
+    {
+      id: 'M4x',
+      match: function (hh, mm) { return mm.charAt(0) === '4'; },
+      timeHeight: '730px',
+      leftWidth: '60px',
+      shape: 'square'
+    },
+    {
+      id: 'Mx1',
+      match: function (hh, mm) { return mm.charAt(1) === '1'; },
+      timeHeight: '580px',
+      leftWidth: '600px',
+      shape: 'square'
+    },
+    {
+      id: 'Mx4',
+      match: function (hh, mm) { return mm.charAt(1) === '4'; },
+      timeHeight: '730px',
+      leftWidth: '450px',
+      shape: 'square'
+    },
+    {
+      id: 'Mx7',
+      match: function (hh, mm) { return mm.charAt(1) === '7'; },
+      timeHeight: '730px',
+      leftWidth: '600px',
+      shape: 'square'
+    },
+    {
+      id: 'M0x',
+      match: function (hh, mm) { return mm.charAt(0) === '0'; },
+      timeHeight: '580px',
+      leftWidth: '165px',
+      shape: 'square'
+    },
+    {
+      id: 'Mx0',
+      match: function (hh, mm) { return mm.charAt(1) === '0'; },
+      timeHeight: '580px',
+      leftWidth: '490px',
+      shape: 'square'
+    },
+    {
+      id: 'H2x',
+      match: function (hh) { return hh.charAt(0) === '2'; },
+      timeHeight: '105px',
+      leftWidth: '20px',
+      shape: 'rectangle'
+    }
+  ];
+
+  function pad2(n) {
+    return n < 10 ? '0' + n : '' + n;
+  }
+
+  function getSyncedNowMs() {
+    return new Date().getTime() + offsetMs;
+  }
+
+  function matchLayoutRule(hh, mm) {
+    var i;
+    for (i = 0; i < LAYOUT_RULES.length; i++) {
+      if (LAYOUT_RULES[i].match(hh, mm)) {
+        return LAYOUT_RULES[i];
+      }
+    }
+    return null;
+  }
+
+  function applyDateBox(shape, dateTextD, dateTextW) {
+    if (shape === 'rectangle') {
+      if (lastShape !== 'rectangle') {
+        domDate.style.height = '60px';
+        domDate.style.width = '150px';
+        domDateD.style.fontSize = '50px';
+        domDateW.style.display = 'none';
+      }
+      domDateD.innerHTML = dateTextD + '&nbsp;<span style="font-size: 25px;">' + dateTextW + '</span>';
+    } else {
+      if (lastShape !== 'square') {
+        domDate.style.height = '100px';
+        domDate.style.width = '100px';
+        domDateD.style.fontSize = '60px';
+        domDateW.style.display = 'inline';
+      }
+      domDateD.innerHTML = dateTextD;
+      domDateW.innerHTML = dateTextW;
+    }
+  }
+
+  function render() {
+    var tzDate = new Date(getSyncedNowMs() + TIMEZONE_OFFSET_MS);
+
+    var hh = pad2(tzDate.getUTCHours());
+    var mm = pad2(tzDate.getUTCMinutes());
+    var timeText = hh + '<br>' + mm;
+
+    var dateTextD = '' + tzDate.getUTCDate();
+    var dateTextW = WEEKDAYS[tzDate.getUTCDay()];
+    var dateKey = tzDate.getUTCFullYear() + '-' + tzDate.getUTCMonth() + '-' + dateTextD;
+
+    if (lastTimeText !== timeText) {
+      domTime.innerHTML = timeText;
+      lastTimeText = timeText;
+    }
+
+    var rule = matchLayoutRule(hh, mm);
+    if (rule && lastLocId !== rule.id) {
+      domTime.style.height = rule.timeHeight;
+      domDateLeft.style.width = rule.leftWidth;
+      lastLocId = rule.id;
+    }
+
+    var nextShape = rule ? rule.shape : 'square';
+    if (lastShape !== nextShape || lastDateKey !== dateKey) {
+      applyDateBox(nextShape, dateTextD, dateTextW);
+      lastShape = nextShape;
+      lastDateKey = dateKey;
+    }
+  }
+
+  function scheduleNextMinuteUpdate() {
+    if (minuteTimerId !== null) {
+      clearTimeout(minuteTimerId);
+      minuteTimerId = null;
+    }
+
+    var nowLocalMs = new Date().getTime();
+    var nowSyncedMs = nowLocalMs + offsetMs;
+    var msIntoMinute = ((nowSyncedMs % 60000) + 60000) % 60000;
+    var delayMs = (60000 - msIntoMinute) + 50; // +50ms 余量防止早唤醒
+
+    expectedWakeLocalMs = nowLocalMs + delayMs;
+    minuteTimerId = setTimeout(function () {
+      minuteTimerId = null;
+
+      var wakeLocalMs = new Date().getTime();
+      if (expectedWakeLocalMs !== null) {
+        var localDrift = Math.abs(wakeLocalMs - expectedWakeLocalMs);
+        if (localDrift > CLOCK_JUMP_THRESHOLD_MS && (wakeLocalMs - lastSyncAttemptMs) > 60000) {
+          syncTime();
+        }
+      }
+
+      render();
+      scheduleNextMinuteUpdate();
+    }, delayMs);
+  }
+
+  function buildSyncUrl() {
+    var baseUrl = window.location.href.split('#')[0];
+    var sep = baseUrl.indexOf('?') === -1 ? '?' : '&';
+    return baseUrl + sep + '_ts=' + new Date().getTime() + '_' + Math.floor(Math.random() * 1000000);
+  }
+
+  function requestServerOffset(method, onDone) {
+    var finished = false;
+    var timeoutId = null;
+    var sentAt = new Date().getTime();
+    var xhr;
+
+    function finish(success, newOffsetMs) {
+      if (finished) {
+        return;
+      }
+      finished = true;
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+      onDone(success, newOffsetMs);
+    }
+
+    try {
+      xhr = new XMLHttpRequest();
+      xhr.onreadystatechange = function () {
+        if (xhr.readyState !== 4 || finished) {
+          return;
+        }
+        var receivedAt = new Date().getTime();
+        var rtt = receivedAt - sentAt;
+
+        if (xhr.status >= 200 && xhr.status < 400) {
+          var dateHeader = xhr.getResponseHeader('Date');
+          var serverMs = dateHeader ? Date.parse(dateHeader) : NaN;
+          if (!isNaN(serverMs) && rtt >= 0 && rtt <= MAX_VALID_RTT_MS) {
+            // HTTP Date 为整秒精度，+500ms 居中补偿并加半程网络延迟
+            var estimatedServerNow = serverMs + 500 + Math.round(rtt / 2);
+            finish(true, estimatedServerNow - receivedAt);
+            return;
+          }
+        }
+        finish(false, 0);
+      };
+
+      timeoutId = setTimeout(function () {
+        if (finished) {
+          return;
+        }
+        try {
+          xhr.abort();
+        } catch (e) {}
+        finish(false, 0);
+      }, REQUEST_TIMEOUT_MS);
+
+      xhr.open(method, buildSyncUrl(), true);
+      try {
+        xhr.setRequestHeader('Cache-Control', 'no-cache');
+        xhr.setRequestHeader('Pragma', 'no-cache');
+      } catch (e) {}
+      xhr.send(null);
+    } catch (e) {
+      finish(false, 0);
+    }
+  }
+
+  function scheduleNextSync(delayMs) {
+    if (syncTimerId !== null) {
+      clearTimeout(syncTimerId);
+      syncTimerId = null;
+    }
+    syncTimerId = setTimeout(function () {
+      syncTimerId = null;
+      syncTime();
+    }, delayMs);
+  }
+
+  function handleSyncResult(success, newOffsetMs) {
+    isSyncing = false;
+
+    if (success) {
+      offsetMs = newOffsetMs;
+      retryCount = 0;
+      render();
+      scheduleNextMinuteUpdate();
+      scheduleNextSync(SYNC_INTERVAL_MS);
+    } else {
+      var retryIndex = retryCount < RETRY_DELAYS_MS.length ? retryCount : RETRY_DELAYS_MS.length - 1;
+      var retryDelay = RETRY_DELAYS_MS[retryIndex];
+      retryCount++;
+      scheduleNextSync(retryDelay);
+    }
+  }
+
+  function syncTime() {
+    if (isSyncing) {
+      return;
+    }
+    isSyncing = true;
+    lastSyncAttemptMs = new Date().getTime();
+
+    requestServerOffset('HEAD', function (success, newOffsetMs) {
+      if (success) {
+        handleSyncResult(true, newOffsetMs);
+      } else {
+        requestServerOffset('GET', handleSyncResult);
+      }
+    });
+  }
+
+  // 初始化：先立即渲染并启动分钟调度，同时后台静默校准标准时间
+  render();
+  scheduleNextMinuteUpdate();
+  syncTime();
+})();
+</script>
+
+</body>
+</html>
